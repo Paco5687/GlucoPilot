@@ -40,6 +40,12 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   snapshot's as-of date and age; the Companion can answer from the latest one.
 
 ### Changed
+- **The Deep model can be one the TensorBreeze connector serves** — set the Deep
+  model server URL to `breeze://connector` and the Deep model name to the
+  model alias. Deep answers are then fitted to that model's window and to the
+  connector's message-size cap before they are sent, and requested whole, with
+  the reply's stop sequences and sampling. Images and the default model are
+  unaffected, and a failure still never falls back to another model.
 - **One report** — the Clinician Brief is merged into the Visit Report. A
   "For" selector (or `/report?for=<specialty>`) gives the Brief's specialty
   views: each shows its own data domains, with labs and documents filtered by

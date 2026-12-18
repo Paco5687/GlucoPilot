@@ -41,6 +41,19 @@ MAX_OUTPUT_TOKENS = 4096
 DEFAULT_MAX_CONTEXT_TOKENS = 4096
 CHAT_TEMPLATE_OVERHEAD_TOKENS = 32
 
+# What the Router and Gateway refuse outright, so a request that would be
+# refused there is refused here first, with the numbers: one message above
+# this many UTF-16 code units, a body above this many bytes, more than four
+# stop sequences, or a stop sequence above 64 characters.
+MAX_MESSAGE_CHARS = 65_536
+MAX_BODY_BYTES = 262_144
+MAX_STOP_SEQUENCES = 4
+MAX_STOP_SEQUENCE_CHARS = 64
+
+# Settings can route the quality ("Deep") tier through this connector:
+# quality_llm_url = "breeze://connector", quality_llm_model = the model alias.
+QUALITY_URL_SCHEME = "breeze://"
+
 # Escalation thresholds for a degraded router (operator-facing, not user-facing).
 RETRYABLE_503_WARN_COUNT = 3
 UNAVAILABLE_WARN_SECONDS = 10 * 60
@@ -67,6 +80,23 @@ def key_file() -> str:
 
 def model_alias() -> str:
     return env("BREEZE_MODEL_ALIAS", "breeze-general-instruct")
+
+
+def is_route_url(raw_url: str | None) -> bool:
+    """True when a Settings model URL names this connector, not a server."""
+    return bool(raw_url) and raw_url.strip().lower().startswith(QUALITY_URL_SCHEME)
+
+
+def quality_alias(raw_url: str | None, model: str | None) -> str | None:
+    """The model alias the quality tier uses on Breeze, or None when Settings
+    send that tier to a local server (or nowhere)."""
+    alias = (model or "").strip()
+    return alias if is_route_url(raw_url) and alias else None
+
+
+def utf16_units(text: str) -> int:
+    """Length as the Router counts it (a JavaScript string length)."""
+    return len(text.encode("utf-16-le")) // 2
 
 
 def request_timeout() -> float:
@@ -170,7 +200,8 @@ def _retry_after(response: httpx.Response) -> float | None:
         return None
 
 
-def _telemetry(response: httpx.Response, body: dict[str, Any] | None, total_ms: float) -> dict[str, Any]:
+def _telemetry(response: httpx.Response, body: dict[str, Any] | None, total_ms: float,
+               alias: str | None = None) -> dict[str, Any]:
     """Operational fields only — deliberately no prompt, completion or schema."""
     usage = (body or {}).get("usage") or {}
     return {
@@ -180,7 +211,7 @@ def _telemetry(response: httpx.Response, body: dict[str, Any] | None, total_ms: 
         "job_id": response.headers.get("X-Breeze-Job-ID"),
         "queue_wait_ms": response.headers.get("X-Breeze-Queue-Wait-Ms"),
         "execution_ms": response.headers.get("X-Breeze-Execution-Ms"),
-        "model": model_alias(),
+        "model": alias or model_alias(),
         "prompt_tokens": usage.get("prompt_tokens"),
         "completion_tokens": usage.get("completion_tokens"),
     }
@@ -244,12 +275,15 @@ async def model_status() -> str:
     return str((await model_capacity())["state"])
 
 
-async def model_capacity() -> dict[str, Any]:
+async def model_capacity(alias: str | None = None) -> dict[str, Any]:
     token = _read_credential()
     async with _client() as client:
-        response = await client.get(
-            f"/v1/models/{model_alias()}/status", headers={"Authorization": f"Bearer {token}"}
-        )
+        try:
+            response = await client.get(
+                f"/v1/models/{alias or model_alias()}/status", headers={"Authorization": f"Bearer {token}"}
+            )
+        except (httpx.ConnectError, httpx.TimeoutException, FileNotFoundError, OSError) as err:
+            raise BreezeError(503, f"Breeze router socket is unreachable at {socket_path()} ({type(err).__name__}).")
     _raise_for_status(response)
     body = response.json() if response.text else {}
     status = str(body.get("state") or "").strip().lower()
@@ -289,8 +323,19 @@ async def complete(
     top_p: float | None = None,
     schema_name: str | None = None,
     prompt_tokens: int | None = None,
+    alias: str | None = None,
+    context_tokens: int | None = None,
+    stop: list[str] | None = None,
+    frequency_penalty: float | None = None,
+    presence_penalty: float | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> Any:
-    """One non-streaming completion. Text only; images are a caller error here."""
+    """One non-streaming completion. Text only; images are a caller error here.
+
+    alias and context_tokens name another model on the same connector and its
+    discovered window (the quality tier); without them the configured default
+    alias and BREEZE_MAX_CONTEXT_TOKENS apply. Pass a dict as meta to receive
+    the finish_reason ("length" means the reply hit max_tokens)."""
     if images:
         # Defence in depth — llm.invoke_llm routes image calls to local vision
         # before reaching this module.
@@ -312,18 +357,37 @@ async def complete(
     required_context = (
         estimated_prompt_tokens + max_tokens + CHAT_TEMPLATE_OVERHEAD_TOKENS
     )
-    if required_context > max_context_tokens():
+    allowed_context = context_tokens if context_tokens is not None else max_context_tokens()
+    if required_context > allowed_context:
         raise BreezeError(
             400,
             f"Breeze request needs approximately {required_context} context tokens; "
-            f"the configured route allows {max_context_tokens()}. Refusing rather "
+            f"the configured route allows {allowed_context}. Refusing rather "
             "than silently truncating clinical context.",
+        )
+    prompt_chars = utf16_units(prompt)
+    if prompt_chars > MAX_MESSAGE_CHARS:
+        raise BreezeError(
+            400,
+            f"Breeze request is {prompt_chars} characters; the route allows {MAX_MESSAGE_CHARS} "
+            "in one message. Refusing rather than silently truncating clinical context.",
+        )
+    if stop is not None and not (
+        isinstance(stop, list)
+        and 1 <= len(stop) <= MAX_STOP_SEQUENCES
+        and all(isinstance(item, str) and 1 <= len(item) <= MAX_STOP_SEQUENCE_CHARS for item in stop)
+    ):
+        raise BreezeError(
+            400,
+            f"Breeze accepts 1-{MAX_STOP_SEQUENCES} stop sequences of at most "
+            f"{MAX_STOP_SEQUENCE_CHARS} characters. Refusing rather than dropping them.",
         )
 
     token = _read_credential()
-    # Exactly the permitted fields — no stream/stop/penalties/tools/model paths.
+    # Exactly the permitted fields — no stream/tools/model paths. A reply is
+    # always requested whole: Companion checks it before anyone reads it.
     payload: dict[str, Any] = {
-        "model": model_alias(),
+        "model": alias or model_alias(),
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
     }
@@ -331,9 +395,23 @@ async def complete(
         payload["temperature"] = temperature
     if top_p is not None:
         payload["top_p"] = top_p
+    if stop is not None:
+        payload["stop"] = stop
+    if frequency_penalty is not None:
+        payload["frequency_penalty"] = frequency_penalty
+    if presence_penalty is not None:
+        payload["presence_penalty"] = presence_penalty
     if response_json_schema:
         payload["response_format"] = _strict_response_format(
             response_json_schema, schema_name or _schema_name(response_json_schema)
+        )
+
+    body_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    if body_bytes > MAX_BODY_BYTES:
+        raise BreezeError(
+            400,
+            f"Breeze request is {body_bytes} bytes; the route allows {MAX_BODY_BYTES}. "
+            "Refusing rather than silently truncating clinical context.",
         )
 
     started = time.monotonic()
@@ -353,13 +431,15 @@ async def complete(
     _raise_for_status(response)
 
     body = response.json() if response.text else {}
-    log.info("breeze completion %s", json.dumps(_telemetry(response, body, total_ms), default=str))
+    log.info("breeze completion %s", json.dumps(_telemetry(response, body, total_ms, alias), default=str))
     _health.record_ok()
 
     choices = body.get("choices") or []
     if not choices:
         raise BreezeError(502, "Breeze returned no choices.")
     content = (choices[0].get("message") or {}).get("content") or ""
+    if meta is not None and choices[0].get("finish_reason"):
+        meta["finish_reason"] = choices[0]["finish_reason"]
     if not response_json_schema:
         return content.strip()
 
@@ -442,12 +522,11 @@ STATICALLY_TINY_SITES = frozenset({
 })
 
 CAPABILITY_CACHE_TTL_SECONDS = 300
-_capability_cache: tuple[float, dict[str, int]] | None = None
+_capability_cache: dict[str, tuple[float, dict[str, int]]] = {}
 
 
 def _reset_capability_cache() -> None:
-    global _capability_cache
-    _capability_cache = None
+    _capability_cache.clear()
 
 
 def _positive_int(value: Any) -> int | None:
@@ -458,7 +537,7 @@ def _positive_int(value: Any) -> int | None:
     return number if number > 0 else None
 
 
-async def discovered_limits() -> dict[str, int]:
+async def discovered_limits(alias: str | None = None, *, strict: bool = False) -> dict[str, int]:
     """The route's context/output limits, discovered when the Router offers them.
 
     New Router releases report `capabilities` on the model-status endpoint and
@@ -467,26 +546,36 @@ async def discovered_limits() -> dict[str, int]:
     "unlimited". Discovery failure (router down, credential missing) also uses
     the fallbacks: the routing budget stays defined, and the dispatch attempt
     surfaces the real problem.
+
+    strict=True is for an alias other than the configured default (the quality
+    tier). The fallback numbers describe the default alias only, so there a
+    failed discovery, or a Router that reports no context window, raises:
+    fitting a Deep prompt to a guessed window would trim evidence for nothing.
     """
-    global _capability_cache
+    key = alias or model_alias()
     now = time.monotonic()
-    if _capability_cache and now - _capability_cache[0] < CAPABILITY_CACHE_TTL_SECONDS:
-        return _capability_cache[1]
+    cached = _capability_cache.get(key)
+    if cached and now - cached[0] < CAPABILITY_CACHE_TTL_SECONDS:
+        return cached[1]
     limits = {
         "max_context_tokens": max_context_tokens(),
         "max_output_tokens": MAX_OUTPUT_TOKENS,
     }
     try:
-        capacity = await model_capacity()
+        capacity = await model_capacity(alias)
     except BreezeError:
+        if strict:
+            raise
         return limits  # not cached: recover as soon as discovery works again
     discovered_context = _positive_int(capacity.get("max_context_tokens"))
     discovered_output = _positive_int(capacity.get("max_output_tokens"))
+    if strict and discovered_context is None:
+        raise BreezeError(503, f"Breeze reports no context window for model {key}.")
     if discovered_context is not None:
         limits["max_context_tokens"] = discovered_context
     if discovered_output is not None:
         limits["max_output_tokens"] = discovered_output
-    _capability_cache = (now, limits)
+    _capability_cache[key] = (now, limits)
     return limits
 
 

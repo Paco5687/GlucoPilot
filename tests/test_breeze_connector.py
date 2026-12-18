@@ -176,10 +176,86 @@ class TestCompletion:
         assert result == "hello from breeze"
         body = [c for c in handler.seen if c[1] == "/v1/chat/completions"][0][3]
         assert set(body) <= {"model", "messages", "temperature", "top_p", "max_tokens", "response_format"}
-        # Explicitly never sent — the route does not accept them.
+        # Never sent unless the caller asks (stop, penalties), or never at all.
         for banned in ("stream", "stop", "frequency_penalty", "presence_penalty", "tools", "functions"):
             assert banned not in body
         assert body["model"] == "breeze-general-instruct"
+
+    def test_another_alias_with_stop_and_sampling(self, router):
+        handler, _ = router
+        handler.routes[("POST", "/v1/chat/completions")] = (200, {
+            "choices": [{"message": {"role": "assistant", "content": " a whole reply "}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 20000, "completion_tokens": 1200},
+        }, {"X-Request-ID": "req-q"})
+        meta: dict = {}
+
+        result = asyncio.run(breeze.complete(
+            "deep question", None, 1200,
+            alias="celestial-annotation", context_tokens=32768, prompt_tokens=20000,
+            stop=["\n\n—", "\n\n–"], temperature=0.6, top_p=0.9,
+            frequency_penalty=0.4, presence_penalty=0.3, meta=meta,
+        ))
+
+        assert result == "a whole reply"
+        assert meta == {"finish_reason": "length"}
+        body = [c for c in handler.seen if c[1] == "/v1/chat/completions"][0][3]
+        assert body == {
+            "model": "celestial-annotation",
+            "messages": [{"role": "user", "content": "deep question"}],
+            "max_tokens": 1200,
+            "temperature": 0.6,
+            "top_p": 0.9,
+            "stop": ["\n\n—", "\n\n–"],
+            "frequency_penalty": 0.4,
+            "presence_penalty": 0.3,
+        }
+
+    def test_the_default_window_still_bounds_the_default_alias(self, router):
+        handler, _ = router
+        handler.routes[("POST", "/v1/chat/completions")] = _completion("never reached")
+        # 20,000 tokens fit the other alias's window above, not this one's.
+        with pytest.raises(breeze.BreezeError) as err:
+            asyncio.run(breeze.complete("deep question", None, 1200, prompt_tokens=20000))
+        assert err.value.status_code == 400
+        assert not [c for c in handler.seen if c[1] == "/v1/chat/completions"]
+
+    @pytest.mark.parametrize("prompt", [
+        "x" * (breeze.MAX_MESSAGE_CHARS + 1),
+        # The Router counts UTF-16 units: one emoji is two.
+        "\U0001F600" * (breeze.MAX_MESSAGE_CHARS // 2 + 1),
+    ])
+    def test_a_message_longer_than_the_route_allows_is_refused_not_cut(self, router, prompt):
+        handler, _ = router
+        handler.routes[("POST", "/v1/chat/completions")] = _completion("never reached")
+
+        with pytest.raises(breeze.BreezeError) as err:
+            asyncio.run(breeze.complete(prompt, None, 100, context_tokens=32768, prompt_tokens=100))
+
+        assert err.value.status_code == 400
+        assert str(breeze.MAX_MESSAGE_CHARS) in err.value.detail
+        assert "silently truncating" in err.value.detail
+        assert "xxxx" not in err.value.detail
+        assert not [c for c in handler.seen if c[1] == "/v1/chat/completions"]
+
+    def test_a_message_at_the_limit_is_sent(self, router):
+        handler, _ = router
+        handler.routes[("POST", "/v1/chat/completions")] = _completion("ok")
+        prompt = "x" * breeze.MAX_MESSAGE_CHARS
+        assert asyncio.run(breeze.complete(prompt, None, 100, context_tokens=32768, prompt_tokens=100)) == "ok"
+
+    @pytest.mark.parametrize("stop", [
+        [], ["a", "b", "c", "d", "e"], [""], ["x" * 65], "\n\n—", ["ok", 7],
+    ])
+    def test_stop_sequences_the_route_would_refuse_are_refused_here(self, router, stop):
+        handler, _ = router
+        handler.routes[("POST", "/v1/chat/completions")] = _completion("never reached")
+
+        with pytest.raises(breeze.BreezeError) as err:
+            asyncio.run(breeze.complete("hi", None, 100, stop=stop))
+
+        assert err.value.status_code == 400
+        assert "stop sequences" in err.value.detail
+        assert not [c for c in handler.seen if c[1] == "/v1/chat/completions"]
 
     def test_structured_output_uses_strict_json_schema(self, router):
         handler, _ = router
