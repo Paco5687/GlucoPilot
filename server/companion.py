@@ -32,6 +32,8 @@ from .llm import (
     count_tokens,
     invoke_llm,
     invoke_llm_stream,
+    prompt_char_limit,
+    prompt_chars,
 )
 from .repositories import EntityRepository, get_repositories
 from .unit_of_work import unit_of_work
@@ -480,14 +482,22 @@ async def _fitted_reply_prompt(
     if not limit:
         return build(_PROMPT_BUDGET_STEPS[0])
     budget = limit - REPLY_MAX_TOKENS - CONTEXT_SAFETY_MARGIN
+    # Some routes (Breeze) also cap one message's length whatever its tokens.
+    char_limit = prompt_char_limit(url_override)
+
+    def too_long(candidate: str) -> bool:
+        return char_limit is not None and prompt_chars(candidate) > char_limit
 
     prompt = build(_PROMPT_BUDGET_STEPS[0])
     for index, step in enumerate(_PROMPT_BUDGET_STEPS):
         candidate = prompt if index == 0 else build(step)
         used = await count_tokens(candidate, url_override, model_override)
         if used is None:
+            if too_long(candidate):
+                prompt = candidate
+                continue
             return candidate  # no tokenizer: cannot budget, so do not pretend to
-        if used <= budget:
+        if used <= budget and not too_long(candidate):
             if index:
                 log.info(
                     "companion prompt trimmed to fit context: %s tokens (budget %s, step %s)",
@@ -503,8 +513,10 @@ async def _fitted_reply_prompt(
         candidate = build(bare, _trimmed_evidence(evidence_context, keep))
         used = await count_tokens(candidate, url_override, model_override)
         if used is None:
+            if too_long(candidate):
+                continue
             return candidate
-        if used <= budget:
+        if used <= budget and not too_long(candidate):
             log.warning(
                 "companion evidence trimmed to fit context: kept %s of %s items (%s tokens, budget %s)",
                 keep, len(evidence_context.get("items") or []), used, budget,

@@ -91,6 +91,9 @@ streaming), grounding repair, health summary, visit narrative, insights,
 patterns, and both image extractors — stay local. No site ever has its
 `max_tokens` reduced to make it eligible.
 
+"Local" here includes the quality tier's model, and Settings may place that
+model on Breeze; see the next section.
+
 Fit is `prompt_tokens + requested_output + 32-token chat overhead` against the
 discovered context window, using the local tokenizer via `count_tokens()`.
 When token counting is unavailable, conditional sites route local; the two
@@ -105,10 +108,47 @@ Routing is logged PHI-free: site identifier, chosen route, reason (eligible /
 site_policy / context_exceeded / output_exceeded / vision / disabled /
 token_count_unavailable), token counts and the limit in force.
 
+## The Deep model on Breeze
+
+The Companion's Deep answers (the quality tier: the reply and its grounding
+repair) can be served by a second model on the same connector. It is a
+Settings choice, not routing:
+
+- **Deep model server URL** = `breeze://connector`
+- **Deep model name** = the model alias the operator granted this connector,
+  e.g. `celestial-annotation`
+
+`BREEZE_ENABLED` must be true, and the connector key must be scoped for that
+alias. It works with `llm_provider = local` or `breeze`. To go back, put a
+local server's URL and model name in the same two fields.
+
+What then happens to a Deep call:
+
+- The prompt is fitted before dispatch to the window the Router reports for
+  that alias (`capabilities.max_context_tokens`) and to the Router's cap on
+  one message, 65,536 characters counted as UTF-16 units. Optional context is
+  shed first and then the evidence tail, exactly as for a local model. If the
+  Router cannot be asked, or reports no window, the call fails: the
+  `BREEZE_MAX_CONTEXT_TOKENS` fallback describes the default alias only.
+- Breeze has no tokenizer endpoint, so tokens are counted by the default
+  local model's tokenizer with the 15% margin `count_tokens()` already applies
+  to a server that cannot count.
+- The reply is requested whole. The Companion checks a reply (citations,
+  safety) before anyone reads it, so nothing visible changes. The reply's
+  stop sequences and sampling (temperature 0.6, top_p 0.9, frequency penalty
+  0.4, presence penalty 0.3) are sent as they are to a local model.
+- The boundaries above hold unchanged: text only, no retry, no fallback to
+  another model once the request has begun, nothing sensitive in logs. A
+  request Breeze would refuse (too long, too many stop sequences) is refused
+  here first, with the numbers.
+
+Images, and every call on the default tier, are unaffected.
+
 ## Context sizing
 
-Breeze's current route has a 4096-token total context window and separately
-caps output at 4096 tokens. The Connector measures text before dispatch and
-fails closed when prompt plus reserved output does not fit. The Companion
-reply and health-summary prompts therefore remain ineligible for this alias;
-they must not be truncated to make them fit.
+The default alias (`BREEZE_MODEL_ALIAS`) has a 4096-token total context
+window and separately caps output at 4096 tokens. The Connector measures text
+before dispatch and fails closed when prompt plus reserved output does not
+fit. The Companion reply and health-summary prompts therefore remain
+ineligible for this alias; they must not be truncated to make them fit. A
+Deep model alias has its own, discovered window (see above).

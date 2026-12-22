@@ -47,6 +47,10 @@ Then set **Deep model server URL** = `unix:///run/glucopilot/ollama.sock` and
 Plain `http://host:port` URLs also work if the container can reach them
 (e.g. via `host.docker.internal`, already added to compose).
 
+The Deep model can instead be one the TensorBreeze connector serves: set
+**Deep model server URL** = `breeze://connector` and **Deep model name** = the
+model alias. See [BREEZE_CONNECTOR.md](BREEZE_CONNECTOR.md#the-deep-model-on-breeze).
+
 ## Graceful loading of a big deep model
 
 Deep answers are requested on demand and infrequently, so a large model

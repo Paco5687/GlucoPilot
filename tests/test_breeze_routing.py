@@ -228,7 +228,7 @@ class TestCapabilityDiscovery:
         monkeypatch.setenv("BREEZE_CONNECTOR_API_KEY_FILE", "/nonexistent/key")
         breeze._reset_capability_cache()
         assert asyncio.run(breeze.discovered_limits())["max_context_tokens"] == breeze.DEFAULT_MAX_CONTEXT_TOKENS
-        assert breeze._capability_cache is None
+        assert breeze._capability_cache == {}
 
     def test_env_fallback_is_configurable_but_never_unlimited(self, router, monkeypatch):
         monkeypatch.setenv("BREEZE_MAX_CONTEXT_TOKENS", "2048")
@@ -324,3 +324,207 @@ class TestEndToEndDispatch:
         # The interactive reply keeps true token streaming via the local path.
         assert asyncio.run(collect()) == ["tok1 ", "tok2"]
         assert not [c for c in router.seen if c[1] == "/v1/chat/completions"]
+
+
+# ── The quality ("Deep") tier on Breeze ─────────────────────────────────────
+
+QUALITY_ALIAS = "celestial-annotation"
+
+
+def _quality_on_breeze(monkeypatch, router, provider="local", context=32768):
+    """Settings as the operator leaves them at the cut-over."""
+    settings = {
+        "llm_provider": provider,
+        "quality_llm_url": "breeze://connector",
+        "quality_llm_model": QUALITY_ALIAS,
+    }
+    monkeypatch.setattr(llm, "config_value", lambda name, default="": settings.get(name, default))
+    monkeypatch.setattr(llm, "count_tokens", _quality_tokens(9000))
+    if context is not None:
+        router.routes[("GET", f"/v1/models/{QUALITY_ALIAS}/status")] = (200, {
+            "state": "ready",
+            "capabilities": {"max_context_tokens": context, "max_output_tokens": 4096,
+                             "supports_json_schema": True, "supports_streaming": True},
+        }, {})
+
+
+def _quality_tokens(value):
+    async def counter(_prompt, *_route):
+        return value
+    return counter
+
+
+def _must_not_run(monkeypatch):
+    async def must_not_run(*args, **kwargs):
+        raise AssertionError("the quality tier left Breeze for another model")
+
+    async def must_not_stream(*args, **kwargs):
+        raise AssertionError("the quality tier left Breeze for another model")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(llm, "_invoke_local", must_not_run)
+    monkeypatch.setattr(llm, "_invoke_anthropic", must_not_run)
+    monkeypatch.setattr(llm, "_invoke_openai", must_not_run)
+    monkeypatch.setattr(llm, "_stream_local", must_not_stream)
+
+
+def _posts(router):
+    return [c[3] for c in router.seen if c[1] == "/v1/chat/completions"]
+
+
+class TestQualityTierOnBreeze:
+    @pytest.mark.parametrize("provider", ["local", "breeze"])
+    def test_a_quality_call_goes_to_the_quality_alias(self, router, monkeypatch, provider):
+        _quality_on_breeze(monkeypatch, router, provider)
+        _must_not_run(monkeypatch)
+
+        result = asyncio.run(llm.invoke_llm("repair this draft", max_tokens=1200, tier="quality",
+                                            site="companion_repair"))
+
+        assert result == "breeze says hi"
+        assert _posts(router) == [{
+            "model": QUALITY_ALIAS,
+            "messages": [{"role": "user", "content": "repair this draft"}],
+            "max_tokens": 1200,
+        }]
+
+    @pytest.mark.parametrize("provider", ["local", "breeze"])
+    def test_a_deep_reply_is_one_whole_request_with_stop_and_sampling(self, router, monkeypatch, provider):
+        _quality_on_breeze(monkeypatch, router, provider)
+        _must_not_run(monkeypatch)
+        router.routes[("POST", "/v1/chat/completions")] = (200, {
+            "choices": [{"message": {"role": "assistant", "content": "a whole deep reply"},
+                         "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 9000, "completion_tokens": 1200},
+        }, {"X-Request-ID": "req-deep"})
+        meta: dict = {}
+
+        async def collect():
+            return [c async for c in llm.invoke_llm_stream(
+                "deep question", max_tokens=1200, tier="quality", stop=["\n\n—", "\n\n–"],
+                site="companion_reply", meta=meta)]
+
+        assert asyncio.run(collect()) == ["a whole deep reply"]
+        assert meta == {"finish_reason": "length"}
+        assert _posts(router) == [{
+            "model": QUALITY_ALIAS,
+            "messages": [{"role": "user", "content": "deep question"}],
+            "max_tokens": 1200,
+            "temperature": 0.6,
+            "top_p": 0.9,
+            "stop": ["\n\n—", "\n\n–"],
+            "frequency_penalty": 0.4,
+            "presence_penalty": 0.3,
+        }]
+
+    def test_the_default_tier_and_images_stay_on_the_local_model(self, router, monkeypatch):
+        _quality_on_breeze(monkeypatch, router)
+        seen = []
+
+        async def local(prompt, schema, max_tokens, images=None, **kw):
+            seen.append((prompt, images, kw.get("url_override")))
+            return "local reply"
+
+        monkeypatch.setattr(llm, "_invoke_local", local)
+
+        assert asyncio.run(llm.invoke_llm("fast question", max_tokens=1200, site="companion_reply")) == "local reply"
+        assert asyncio.run(llm.invoke_llm("read this", max_tokens=400, tier="quality",
+                                          images=["image/png|AAAA"])) == "local reply"
+        assert seen == [("fast question", None, None), ("read this", ["image/png|AAAA"], None)]
+        assert _posts(router) == []
+
+    @pytest.mark.parametrize("status", [429, 503])
+    def test_a_refused_deep_reply_surfaces_without_retry_or_another_model(self, router, monkeypatch, status):
+        _quality_on_breeze(monkeypatch, router)
+        _must_not_run(monkeypatch)
+        router.routes[("POST", "/v1/chat/completions")] = (status, {"error": "busy"}, {"Retry-After": "5"})
+
+        async def collect():
+            return [c async for c in llm.invoke_llm_stream("deep question", max_tokens=1200, tier="quality",
+                                                           site="companion_reply")]
+
+        with pytest.raises(breeze.BreezeError) as err:
+            asyncio.run(collect())
+        assert err.value.retryable
+        assert len(_posts(router)) == 1
+
+    def test_breeze_switched_off_fails_before_any_request(self, router, monkeypatch):
+        _quality_on_breeze(monkeypatch, router)
+        _must_not_run(monkeypatch)
+        monkeypatch.setenv("BREEZE_ENABLED", "false")
+
+        with pytest.raises(breeze.BreezeError) as err:
+            asyncio.run(llm.invoke_llm("deep question", max_tokens=1200, tier="quality"))
+        assert err.value.status_code == 503
+        assert "not enabled" in err.value.detail
+        assert router.seen == []
+
+    def test_an_unknown_window_fails_rather_than_guessing_one(self, router, monkeypatch):
+        _quality_on_breeze(monkeypatch, router, context=None)
+        _must_not_run(monkeypatch)
+
+        # No status route for the alias: the Router answers 404.
+        with pytest.raises(breeze.BreezeError):
+            asyncio.run(llm.invoke_llm("deep question", max_tokens=1200, tier="quality"))
+        assert _posts(router) == []
+
+        # A Router that answers but names no window is no better.
+        router.routes[("GET", f"/v1/models/{QUALITY_ALIAS}/status")] = (200, {"state": "ready"}, {})
+        with pytest.raises(breeze.BreezeError) as err:
+            asyncio.run(llm.context_limit("breeze://connector", QUALITY_ALIAS))
+        assert "no context window" in err.value.detail
+        assert _posts(router) == []
+
+    def test_a_prompt_too_big_for_the_window_is_refused_with_the_numbers(self, router, monkeypatch):
+        _quality_on_breeze(monkeypatch, router)
+        _must_not_run(monkeypatch)
+        monkeypatch.setattr(llm, "count_tokens", _quality_tokens(32000))
+
+        with pytest.raises(breeze.BreezeError) as err:
+            asyncio.run(llm.invoke_llm("deep question", max_tokens=1200, tier="quality"))
+        assert err.value.status_code == 400
+        assert "33232" in err.value.detail and "32768" in err.value.detail
+        assert _posts(router) == []
+
+    def test_the_window_and_message_cap_the_companion_fits_to(self, router, monkeypatch):
+        _quality_on_breeze(monkeypatch, router)
+
+        assert asyncio.run(llm.context_limit("breeze://connector", QUALITY_ALIAS)) == 32768
+        assert llm.prompt_char_limit("breeze://connector") == breeze.MAX_MESSAGE_CHARS
+        assert llm.prompt_char_limit("unix:///run/glucopilot/shared-llm.sock") is None
+        assert llm.prompt_char_limit(None) is None
+        assert llm.prompt_chars("a\U0001F600") == 3
+        # The default alias keeps its own, separately cached limits.
+        assert asyncio.run(breeze.discovered_limits())["max_context_tokens"] == breeze.DEFAULT_MAX_CONTEXT_TOKENS
+
+    def test_tokens_are_counted_by_the_default_tokenizer_with_the_margin(self, router, monkeypatch):
+        asked = []
+
+        async def tokenize(raw_url, model, text):
+            asked.append(raw_url)
+            return 1000
+
+        monkeypatch.setattr(llm, "_tokenize_once", tokenize)
+        monkeypatch.setattr(llm, "config_value", lambda name, default="": default)
+
+        count = asyncio.run(llm.count_tokens("evidence", "breeze://connector", QUALITY_ALIAS))
+
+        assert count == int(1000 * llm.PROXY_TOKENIZER_MARGIN) + 1
+        # Breeze has no /tokenize; it is never asked.
+        assert asked == [llm.LOCAL_URL_DEFAULT]
+
+    def test_a_local_quality_model_is_untouched(self, router, monkeypatch):
+        settings = {"llm_provider": "local", "quality_llm_url": "unix:///run/glucopilot/shared-llm.sock",
+                    "quality_llm_model": "shared-llm"}
+        monkeypatch.setattr(llm, "config_value", lambda name, default="": settings.get(name, default))
+        seen = {}
+
+        async def local(prompt, schema, max_tokens, images=None, **kw):
+            seen.update(kw)
+            return "local quality reply"
+
+        monkeypatch.setattr(llm, "_invoke_local", local)
+        assert asyncio.run(llm.invoke_llm("q", max_tokens=1200, tier="quality")) == "local quality reply"
+        assert (seen["url_override"], seen["model_override"]) == ("unix:///run/glucopilot/shared-llm.sock", "shared-llm")
+        assert router.seen == []
+

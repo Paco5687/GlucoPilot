@@ -83,6 +83,10 @@ async def context_limit(url_override: str | None = None, model_override: str | N
     """
     raw_url = url_override or config_value("local_llm_url", LOCAL_URL_DEFAULT)
     model = model_override or config_value("local_llm_model", LOCAL_MODEL_DEFAULT)
+    if breeze.is_route_url(raw_url):
+        # The quality tier on Breeze: the Router reports the window. A failed
+        # discovery raises rather than guessing one (breeze.discovered_limits).
+        return (await breeze.discovered_limits(model, strict=True))["max_context_tokens"]
     cache_key = f"{raw_url}|{model}"
     if cache_key in _CONTEXT_LIMIT_CACHE:
         return _CONTEXT_LIMIT_CACHE[cache_key] or None
@@ -138,11 +142,12 @@ async def count_tokens(
 
     Ollama has no /tokenize, so a budgeted quality-tier prompt is counted by the
     default vLLM server's tokenizer instead, inflated by PROXY_TOKENIZER_MARGIN
-    to absorb vocabulary drift between the two models.
+    to absorb vocabulary drift between the two models. Breeze has no /tokenize
+    either, so the quality tier on Breeze is counted the same way.
     """
     raw_url = url_override or config_value("local_llm_url", LOCAL_URL_DEFAULT)
     model = model_override or config_value("local_llm_model", LOCAL_MODEL_DEFAULT)
-    count = await _tokenize_once(raw_url, model, text)
+    count = None if breeze.is_route_url(raw_url) else await _tokenize_once(raw_url, model, text)
     if count is not None:
         return count
     default_url = config_value("local_llm_url", LOCAL_URL_DEFAULT)
@@ -153,6 +158,18 @@ async def count_tokens(
     if proxied is None:
         return None
     return int(proxied * PROXY_TOKENIZER_MARGIN) + 1
+
+
+def prompt_char_limit(url_override: str | None = None) -> int | None:
+    """The most characters one prompt may have on the route a tier's Settings
+    URL names, or None when only the token window bounds it. Breeze caps a
+    single message; a local server, and the default model, do not."""
+    return breeze.MAX_MESSAGE_CHARS if breeze.is_route_url(url_override) else None
+
+
+def prompt_chars(text: str) -> int:
+    """A prompt's length in the unit prompt_char_limit is given in."""
+    return breeze.utf16_units(text)
 
 
 def _extract_json(text: str) -> Any:
@@ -341,6 +358,64 @@ async def _invoke_local_vision(
                               url_override=raw_url, model_override=model)
 
 
+# What the Companion's streamed reply is sampled with. Anti-repetition: the
+# small local model otherwise loops. The quality tier on Breeze sends the same
+# values, which are the ones its answers were judged with.
+_REPLY_SAMPLING = {
+    "temperature": 0.6,
+    "top_p": 0.9,
+    "frequency_penalty": 0.4,
+    "presence_penalty": 0.3,
+}
+
+
+def _quality_on_breeze(tier: str, images: list[str] | None = None) -> tuple[str, str] | None:
+    """(Settings URL, model alias) when the quality tier is served through the
+    Breeze connector, else None. Images never take this route."""
+    if tier != "quality" or images:
+        return None
+    q_url = config_value("quality_llm_url")
+    alias = breeze.quality_alias(q_url, config_value("quality_llm_model"))
+    return (q_url, alias) if alias else None
+
+
+async def _complete_quality_on_breeze(
+    prompt: str,
+    response_json_schema: dict | None,
+    max_tokens: int,
+    q_url: str,
+    alias: str,
+    *,
+    stop: list[str] | None = None,
+    sampling: dict[str, float] | None = None,
+    meta: dict | None = None,
+) -> Any:
+    """One whole quality-tier answer from Breeze. The same rule as every
+    Breeze call: once the request has begun, a failure surfaces. It is never
+    retried, and never rerouted to another model."""
+    if not breeze.enabled():
+        raise breeze.BreezeError(
+            503, "The quality model is set to use Breeze, but Breeze is not enabled (BREEZE_ENABLED)."
+        )
+    limits = await breeze.discovered_limits(alias, strict=True)
+    breeze._log_route("quality_tier", "breeze", "quality_setting", prompt_tokens=None,
+                      output_tokens=max_tokens, limit=limits["max_context_tokens"])
+    return await breeze.complete(
+        prompt,
+        response_json_schema,
+        max_tokens,
+        alias=alias,
+        context_tokens=limits["max_context_tokens"],
+        # Counted by the default model's tokenizer with a margin (count_tokens).
+        # None falls back to a byte count, which refuses a large prompt rather
+        # than risk overrunning the window.
+        prompt_tokens=await count_tokens(prompt, q_url, alias),
+        stop=stop,
+        meta=meta,
+        **(sampling or {}),
+    )
+
+
 async def _dispatch_local_text(
     prompt: str,
     response_json_schema: dict | None,
@@ -351,7 +426,15 @@ async def _dispatch_local_text(
 ) -> Any:
     """The existing local provider behaviour, exactly — including the quality
     tier diversion. Shared by provider=local and by hybrid Breeze routing when
-    a call stays local."""
+    a call stays local. The quality tier itself may be a model on Breeze
+    (quality_llm_url = breeze://connector); that is a Settings choice, made
+    before any request, not a fallback."""
+    on_breeze = _quality_on_breeze(tier, images)
+    if on_breeze:
+        return await _complete_quality_on_breeze(
+            prompt, response_json_schema, max_tokens, *on_breeze,
+            sampling=None if temperature is None else {"temperature": temperature},
+        )
     if tier == "quality" and not images:
         q_url = config_value("quality_llm_url")
         q_model = config_value("quality_llm_model")
@@ -469,11 +552,7 @@ async def _stream_local(prompt: str, max_tokens: int, url_override: str | None =
         "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": prompt}],
         "stream": True,
-        # Anti-repetition sampling — the small local model otherwise loops.
-        "temperature": 0.6,
-        "top_p": 0.9,
-        "frequency_penalty": 0.4,
-        "presence_penalty": 0.3,
+        **_REPLY_SAMPLING,
     }
     if stop:
         payload["stop"] = stop
@@ -520,6 +599,22 @@ def _local_stream_overrides(tier: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+async def _stream_local_tier(prompt: str, max_tokens: int, tier: str, stop: list[str] | None, meta: dict | None):
+    """The local provider's reply stream for a tier. When Settings put the
+    quality tier on Breeze, the reply is one whole request and one chunk: the
+    Companion checks a reply before anyone reads it, so nothing is lost, and a
+    caller watching deltas sees real progress or none at all."""
+    on_breeze = _quality_on_breeze(tier)
+    if on_breeze:
+        text = await _complete_quality_on_breeze(
+            prompt, None, max_tokens, *on_breeze, stop=stop, sampling=_REPLY_SAMPLING, meta=meta
+        )
+        yield text if isinstance(text, str) else str(text)
+        return
+    async for chunk in _stream_local(prompt, max_tokens, *_local_stream_overrides(tier), stop=stop, meta=meta):
+        yield chunk
+
+
 async def invoke_llm_stream(prompt: str, max_tokens: int = 700, tier: str = "default", stop: list[str] | None = None, site: str = "", meta: dict | None = None):
     """Yield reply text incrementally. The local provider streams token-by-token;
     cloud providers yield the full reply once (correct, just not chunked).
@@ -533,8 +628,12 @@ async def invoke_llm_stream(prompt: str, max_tokens: int = 700, tier: str = "def
     unchanged. Deliberately not split into fake token-sized pieces — a caller
     watching deltas should see real generation progress or none at all.
 
-    Pass a dict as `meta` to receive the local stream's finish_reason
-    ("length" means the reply hit max_tokens)."""
+    The quality tier can be a model on Breeze instead of a local server
+    (Settings: quality_llm_url = breeze://connector). It then also arrives as
+    one chunk, with the caller's stop sequences and the reply sampling sent.
+
+    Pass a dict as `meta` to receive the finish_reason ("length" means the
+    reply hit max_tokens)."""
     provider = config_value("llm_provider", "anthropic").strip().lower()
     if provider == "breeze":
         route, details = await breeze.route_text_call(site, prompt, max_tokens, count_tokens)
@@ -550,11 +649,11 @@ async def invoke_llm_stream(prompt: str, max_tokens: int = 700, tier: str = "def
             yield text if isinstance(text, str) else str(text)
             return
         # Hybrid: this call stays on the local provider, which really streams.
-        async for chunk in _stream_local(prompt, max_tokens, *_local_stream_overrides(tier), stop=stop, meta=meta):
+        async for chunk in _stream_local_tier(prompt, max_tokens, tier, stop, meta):
             yield chunk
         return
     if provider == "local":
-        async for chunk in _stream_local(prompt, max_tokens, *_local_stream_overrides(tier), stop=stop, meta=meta):
+        async for chunk in _stream_local_tier(prompt, max_tokens, tier, stop, meta):
             yield chunk
         return
     text = await invoke_llm(prompt, max_tokens=max_tokens, tier=tier)

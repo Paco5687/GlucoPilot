@@ -151,6 +151,81 @@ def test_irreducible_evidence_raises_instead_of_a_502(fake_model):
     assert "context window" in str(excinfo.value)
 
 
+def test_a_route_that_caps_message_length_is_fitted_to_it_too(fake_model, monkeypatch):
+    """Breeze refuses one message above a fixed length, however few tokens it is."""
+    fake_model["limit"] = 10_000_000  # tokens never bind here
+    full = _fit()
+    cap = len(full) - 1
+    monkeypatch.setattr(companion, "prompt_char_limit", lambda _url: cap)
+
+    prompt = _fit()
+
+    assert len(prompt) <= cap < len(full)
+    assert "What changed this week?" in prompt
+
+
+def test_the_evidence_tail_is_shed_for_the_message_cap(fake_model, monkeypatch):
+    fake_model["limit"] = 10_000_000
+    evidence = {"items": [{"id": f"e{index}", "blob": "x" * 2_000} for index in range(40)]}
+    bare = _fit(evidence_context=evidence, prompt_args={"memories": 0, "history_turns": 0, "sources": 0})
+    # Just under the leanest prompt that keeps every item: some must go.
+    cap = len(bare) - 300
+    monkeypatch.setattr(companion, "prompt_char_limit", lambda _url: cap)
+
+    prompt = _fit(evidence_context=evidence)
+
+    assert len(prompt) <= cap
+    assert "What changed this week?" in prompt
+
+
+def test_a_message_cap_nothing_can_meet_raises(fake_model, monkeypatch):
+    fake_model["limit"] = 10_000_000
+    monkeypatch.setattr(companion, "prompt_char_limit", lambda _url: 100)
+
+    with pytest.raises(Exception) as excinfo:
+        _fit()
+
+    assert "context window" in str(excinfo.value)
+
+
+def test_the_cap_holds_even_when_tokens_cannot_be_counted(monkeypatch):
+    async def limit(*_args, **_kwargs):
+        return 32768
+
+    async def no_count(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(companion, "context_limit", limit)
+    monkeypatch.setattr(companion, "count_tokens", no_count)
+    full = _fit()
+    monkeypatch.setattr(companion, "prompt_char_limit", lambda _url: len(full) - 1)
+
+    assert len(_fit()) < len(full)
+
+
+def test_the_quality_tier_on_breeze_is_fitted_to_its_route(fake_model, monkeypatch):
+    seen = []
+
+    async def limit(url=None, model=None):
+        seen.append((url, model))
+        return 32768
+
+    settings = {"quality_llm_url": "breeze://connector", "quality_llm_model": "celestial-annotation"}
+    monkeypatch.setattr(companion, "config_value", lambda name, default="": settings.get(name, default))
+    monkeypatch.setattr(companion, "context_limit", limit)
+    args = _prompt_args()
+
+    prompt = asyncio.run(companion._fitted_reply_prompt(
+        args["user_msg"], args["evidence_context"], args["memories"], args["history"],
+        args["sources"], args["metrics"], tier="quality",
+    ))
+
+    assert seen == [("breeze://connector", "celestial-annotation")]
+    assert len(prompt) <= 65_536
+    used = int(len(prompt) / fake_model["chars_per_token"])
+    assert used <= 32768 - companion.REPLY_MAX_TOKENS - companion.CONTEXT_SAFETY_MARGIN
+
+
 def test_health_summary_sheds_evidence_items_to_fit(fake_model):
     context = {
         "window_days": 90,
